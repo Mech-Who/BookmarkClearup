@@ -19,8 +19,10 @@ from PySide6.QtWidgets import (
 
 from src.bookmark_io import clean_backups, list_backups, output_documents, write_bookmark_file
 from src.chromium import discover_browser_sources, discover_profiles
-from src.cli import _load_input, _path_format, main as cli_main
+from src.cli import _load_input, _path_format, main as cli_main, preview_merged_roots
 from src.domain_ops import apply_domain_selections, find_same_domain_groups
+from src.entity import BookmarkFolder
+from src.functional import _dir_tuple, visit
 from src.html_io import write_html_file
 from src.safari_io import build_safari_plist, write_safari_file
 
@@ -40,6 +42,9 @@ _ICONS = {
     "play": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4" fill="{c}"/></svg>',
     "search": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
     "download": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>',
+    "list": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
+    "tree": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v12a3 3 0 0 0 3 3h9"/><path d="M6 9h12"/><circle cx="18" cy="9" r="2"/><circle cx="18" cy="18" r="2"/></svg>',
+    "link": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
 }
 
 
@@ -338,12 +343,18 @@ class CommandThread(QThread):
     def __init__(self, arguments: list[str], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.arguments = arguments
+        self.merged_roots: dict[str, BookmarkFolder] | None = None
 
     def run(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         try:
             with redirect_stdout(out), redirect_stderr(err):
                 code = cli_main(self.arguments)
+            if code == 0:
+                try:
+                    self.merged_roots = preview_merged_roots(self.arguments)
+                except (OSError, ValueError, SystemExit):
+                    self.merged_roots = None
         except SystemExit as exc:
             code = int(exc.code or 0)
         except Exception as exc:
@@ -522,12 +533,18 @@ class MainWindow(QMainWindow):
         scroll.setWidget(scroll_inner)
         _pack(QVBoxLayout, [(scroll, 1), self.run_button], left_col, margins=(0, 0, 0, 0), spacing=10)
 
-        # Right column: Segmented Summary / Logs view
+        # Right column: Segmented Preview / Summary / Logs view
         right_col = QFrame(objectName="groupBox")
         sub_seg = QFrame(objectName="segmented")
-        self._sub_btns = [QPushButton("操作摘要", objectName="subTab"), QPushButton("运行记录", objectName="subTab")]
+        self._sub_btns = [
+            QPushButton("书签预览", objectName="subTab"),
+            QPushButton("操作摘要", objectName="subTab"),
+            QPushButton("运行记录", objectName="subTab"),
+        ]
         _pack(QHBoxLayout, self._sub_btns, sub_seg, margins=(2, 2, 2, 2), spacing=2)
         self._sub_stack = QStackedWidget()
+        self._merged_roots: dict[str, BookmarkFolder] | None = None
+        self._sub_stack.addWidget(self._build_preview_panel())
         self.summary = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True)
         self.summary.setHeaderLabels(["配置项", "当前值"])
         self.log = QPlainTextEdit(readOnly=True, placeholderText="点击左下角按钮后，运行统计与日志将在此展示")
@@ -535,7 +552,7 @@ class MainWindow(QMainWindow):
         self._sub_stack.addWidget(self.log)
         for idx, b in enumerate(self._sub_btns):
             b.clicked.connect(lambda _=False, i=idx: self._switch_subtab(i))
-        self._switch_subtab(0)
+        self._switch_subtab(1)
         _pack(QVBoxLayout, [
             _pack(QHBoxLayout, [sub_seg, None]),
             (self._sub_stack, 1),
@@ -560,6 +577,114 @@ class MainWindow(QMainWindow):
             b.setProperty("active", "true" if i == idx else "false")
             b.style().unpolish(b)
             b.style().polish(b)
+
+    def _build_preview_panel(self) -> QWidget:
+        panel = QWidget()
+        mode_seg = QFrame(objectName="segmented")
+        self.preview_tree_btn = QPushButton("树形", objectName="subTab")
+        self.preview_tree_btn.setIcon(_svg_icon("tree", 13, "#09090B"))
+        self.preview_flat_btn = QPushButton("平铺", objectName="subTab")
+        self.preview_flat_btn.setIcon(_svg_icon("list", 13, "#71717A"))
+        _pack(QHBoxLayout, [self.preview_tree_btn, self.preview_flat_btn], mode_seg, margins=(2, 2, 2, 2), spacing=2)
+        self.preview_filter_edit = QLineEdit(placeholderText="按名称、链接或目录筛选…")
+        self.preview_filter_edit.textChanged.connect(self._render_merge_preview)
+        self.preview_count_label = QLabel("点击「预览合并」后在此查看结果", objectName="muted")
+
+        self.preview_stack = QStackedWidget()
+        self.preview_tree = QTreeWidget(alternatingRowColors=True)
+        self.preview_tree.setHeaderLabels(["名称 / 目录", "链接 (URL)", "所在目录"])
+        self.preview_flat = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True)
+        self.preview_flat.setSortingEnabled(True)
+        self.preview_flat.setHeaderLabels(["名称", "链接 (URL)", "所在目录"])
+        self.preview_stack.addWidget(self.preview_tree)
+        self.preview_stack.addWidget(self.preview_flat)
+
+        self.preview_tree_btn.clicked.connect(lambda: self.set_preview_mode("tree"))
+        self.preview_flat_btn.clicked.connect(lambda: self.set_preview_mode("flat"))
+        self.set_preview_mode("tree")
+
+        _pack(QVBoxLayout, [
+            _pack(QHBoxLayout, [mode_seg, (self.preview_filter_edit, 1), self.preview_count_label], spacing=8),
+            (self.preview_stack, 1),
+        ], panel, margins=(0, 0, 0, 0), spacing=8)
+        return panel
+
+    def set_preview_mode(self, mode: str) -> None:
+        is_tree = mode == "tree"
+        self.preview_stack.setCurrentIndex(0 if is_tree else 1)
+        for btn, active, icon_name in ((self.preview_tree_btn, is_tree, "tree"), (self.preview_flat_btn, not is_tree, "list")):
+            btn.setProperty("active", "true" if active else "false")
+            btn.setIcon(_svg_icon(icon_name, 13, "#09090B" if active else "#71717A"))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def populate_merge_preview(self, roots: dict[str, BookmarkFolder]) -> None:
+        """Store merged roots and render both tree and flat bookmark previews."""
+        self._merged_roots = roots
+        self._render_merge_preview()
+        self._switch_subtab(0)
+
+    def _render_merge_preview(self) -> None:
+        self.preview_tree.clear()
+        self.preview_flat.clear()
+        if not self._merged_roots:
+            return
+        kw = self.preview_filter_edit.text().strip().lower()
+        folder_icon, link_icon = _svg_icon("folder", 13, "#71717A"), _svg_icon("link", 13, "#2563EB")
+        multi = len(self._merged_roots) > 1
+        shown = 0
+
+        def _folder_str(rname: str, parts: tuple[str, ...]) -> str:
+            prefix = f"{rname}/" if multi else "/"
+            return prefix + "/".join(parts) if parts else (rname if multi else "/")
+
+        def _build_tree(folder: BookmarkFolder, parent_item, rname: str, parts: tuple[str, ...]) -> int:
+            nonlocal shown
+            matched = 0
+            for c in folder.children:
+                if isinstance(c, BookmarkFolder):
+                    sub_parts = parts + (c.name.strip(),)
+                    f_item = QTreeWidgetItem([c.name, "", _folder_str(rname, sub_parts)])
+                    f_item.setIcon(0, folder_icon)
+                    sub_cnt = _build_tree(c, f_item, rname, sub_parts)
+                    if not kw or sub_cnt > 0 or kw in c.name.lower():
+                        f_item.setText(0, f"{c.name} ({sub_cnt})")
+                        (parent_item.addChild if parent_item is not None else self.preview_tree.addTopLevelItem)(f_item)
+                        f_item.setExpanded(True)
+                        matched += sub_cnt
+                else:
+                    loc = _folder_str(rname, parts)
+                    if kw and kw not in c.name.lower() and kw not in c.url.lower() and kw not in loc.lower():
+                        continue
+                    p_item = QTreeWidgetItem([c.name, c.url, loc])
+                    p_item.setIcon(0, link_icon)
+                    p_item.setToolTip(1, c.url)
+                    (parent_item.addChild if parent_item is not None else self.preview_tree.addTopLevelItem)(p_item)
+                    flat_it = QTreeWidgetItem(self.preview_flat, [c.name, c.url, loc])
+                    flat_it.setIcon(0, link_icon)
+                    flat_it.setToolTip(1, c.url)
+                    matched += 1
+                    shown += 1
+            return matched
+
+        self.preview_flat.setSortingEnabled(False)
+        for rname, root in self._merged_roots.items():
+            if multi:
+                top = QTreeWidgetItem([rname, "", rname])
+                top.setIcon(0, folder_icon)
+                cnt = _build_tree(root, top, rname, ())
+                if not kw or cnt > 0:
+                    top.setText(0, f"{rname} ({cnt})")
+                    self.preview_tree.addTopLevelItem(top)
+                    top.setExpanded(True)
+            else:
+                _build_tree(root, None, rname, ())
+        self.preview_flat.setSortingEnabled(True)
+        for tw in (self.preview_tree, self.preview_flat):
+            tw.setColumnWidth(0, 170)
+            tw.setColumnWidth(1, 200)
+        total = sum(sum(1 for _ in visit(r)) for r in self._merged_roots.values())
+        self.preview_count_label.setText(f"显示 {shown} / {total} 条" if kw else f"共 {total} 条书签")
 
     def _file_inputs(self) -> QWidget:
         box = QFrame(objectName="groupBox")
@@ -910,6 +1035,8 @@ class MainWindow(QMainWindow):
         if m := _STATS.search(stdout):
             for k in self.stat_values:
                 self.stat_values[k].setText(m.group(k))
+        if code == 0 and self.command_thread is not None and self.command_thread.merged_roots:
+            self.populate_merge_preview(self.command_thread.merged_roots)
         self._status("操作完成" if code == 0 else f"操作失败（退出码 {code}）", code != 0)
         self.run_button.setEnabled(True)
         self.command_thread = None

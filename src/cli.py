@@ -88,6 +88,26 @@ def _write_independent_outputs(plans: list[tuple[Path, str, InputDocument]], mer
         raise original
 
 
+def preview_merged_roots(argv: list[str]) -> dict[str, BookmarkFolder] | None:
+    """Compute merged bookmark roots for preview without writing any files."""
+    parser = _parser()
+    a = parser.parse_args(argv)
+    if a.clean_backups or a.list_profiles or a.detect_browsers:
+        return None
+    prof_m = bool(a.base_browser or a.base_profile or a.source_browser or a.source_profile)
+    if prof_m:
+        if not (a.base_browser and a.base_profile and ((a.source_browser and a.source_profile) or a.inspect_domains)):
+            return None
+        base_path = str(profile_bookmarks_path(a.base_browser, a.base_profile))
+        source_paths = [str(profile_bookmarks_path(a.source_browser, p)) for p in (a.source_profile or [])] if a.source_browser else []
+    elif a.base and (a.source or a.inspect_domains):
+        base_path, source_paths = a.base, (a.source or [])
+    else:
+        return None
+    inputs = [_load_input(p) for p in [base_path, *source_paths]]
+    return merge_documents(*(it.roots for it in inputs), strategy=a.strategy, cross_folder=a.cross_folder, group_domain_min=a.group_by_domain)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     a = parser.parse_args(argv)

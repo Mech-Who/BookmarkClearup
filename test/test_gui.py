@@ -133,3 +133,37 @@ def test_command_thread_captures_cli_output(app, monkeypatch):
     thread.run()
 
     assert result == [(0, "base=1 sources=2 new=2 result=3\n", "")]
+
+
+def test_merge_preview_renders_tree_flat_and_filter(window, repo_temp_dir):
+    import json
+    from src.cli import preview_merged_roots
+
+    base = repo_temp_dir / "base.json"
+    src = repo_temp_dir / "src.json"
+    base.write_text(json.dumps({"roots": {"bookmark_bar": {
+        "type": "folder", "name": "Bookmarks", "id": "1", "date_added": "1", "date_last_used": "0", "date_modified": "1",
+        "children": [{"type": "folder", "name": "Work", "id": "2", "date_added": "1", "date_last_used": "0", "date_modified": "1",
+                      "children": [{"type": "url", "name": "Docs", "url": "https://docs.example", "id": "3", "date_added": "1", "date_last_used": "1"}]}],
+    }}}), encoding="utf-8")
+    src.write_text(json.dumps({"roots": {"bookmark_bar": {
+        "type": "folder", "name": "Bookmarks", "id": "1", "date_added": "1", "date_last_used": "0", "date_modified": "1",
+        "children": [{"type": "url", "name": "GitHub", "url": "https://github.com/org", "id": "4", "date_added": "1", "date_last_used": "2"}],
+    }}}), encoding="utf-8")
+
+    merged = preview_merged_roots(["--base", str(base), "--source", str(src)])
+    assert merged is not None
+    window.populate_merge_preview(merged)
+
+    # Tree view shows folder + root bookmark; flat view shows all 2 bookmarks with URL & folder
+    assert window.preview_tree.topLevelItemCount() == 2
+    assert window.preview_flat.topLevelItemCount() == 2
+    assert "共 2 条" in window.preview_count_label.text()
+
+    # Switch to flat mode and filter
+    window.set_preview_mode("flat")
+    assert window.preview_stack.currentIndex() == 1
+    window.preview_filter_edit.setText("github")
+    assert window.preview_flat.topLevelItemCount() == 1
+    assert window.preview_flat.topLevelItem(0).text(1) == "https://github.com/org"
+    assert "1 / 2" in window.preview_count_label.text()
