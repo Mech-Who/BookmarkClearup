@@ -1,113 +1,98 @@
-"""安全读取和写回 Chromium 书签 JSON 文件。"""
-
-import json
-import os
-import re
-import shutil
-import tempfile
+"""Safe Chromium bookmark JSON I/O and backup management."""
+import json, os, re  # os kept for monkeypatching os.replace / os.link in tests
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
 from src.entity import BookmarkFolder
-from src.safe_file import atomic_write
 from src.functional import dump_json_folder, merge, parse_json_item
+from src.safe_file import atomic_write
 
 SUPPORTED_ROOTS = ("bookmark_bar", "other", "synced")
+_BACKUP_RE = re.compile(r"^.+\.(\d{8}_\d{6})_bookmark_backup(?:_\d+)?\.bak$")
+
+
+def _read_roots(path: Path) -> tuple[dict, dict]:
+    try:
+        with path.open("r", encoding="utf-8") as s:
+            doc = json.load(s)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in bookmark file: {path}") from exc
+    roots = doc.get("roots") if isinstance(doc, dict) else None
+    if not isinstance(roots, dict):
+        raise ValueError(f"bookmark file roots must be an object: {path}")
+    return doc, roots
 
 
 def load_chromium_file(path: Path | str) -> tuple[dict, dict[str, BookmarkFolder]]:
-    """读取 Chromium 文档，解析存在的受支持根节点并保留其余字段。"""
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"bookmark file does not exist: {path}")
-    try:
-        with path.open("r", encoding="utf-8") as stream:
-            document = json.load(stream)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid JSON in bookmark file: {path}") from exc
-    roots = document.get("roots") if isinstance(document, dict) else None
-    if not isinstance(roots, dict):
-        raise ValueError(f"bookmark file roots must be an object: {path}")
-    parsed = {}
+    doc, roots = _read_roots(path)
+    parsed: dict[str, BookmarkFolder] = {}
     for name in SUPPORTED_ROOTS:
         if name not in roots:
             continue
         if not isinstance(roots[name], dict):
             raise ValueError(f"roots.{name} must be an object: {path}")
         try:
-            root_data = deepcopy(roots[name])
-            root_data.setdefault("date_modified", "0")
-            root_data.setdefault("date_added", "0")
-            root_data.setdefault("date_last_used", "0")
-            parsed[name] = parse_json_item(root_data)
+            rd = {"date_modified": "0", "date_added": "0", "date_last_used": "0", **roots[name]}
+            parsed[name] = parse_json_item(rd)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"invalid roots.{name} in {path}: {exc}") from exc
     if not parsed:
         raise ValueError(f"bookmark file must contain at least one supported root: {path}")
-    return document, parsed
+    return doc, parsed
 
 
-def merge_documents(*root_sets: dict[str, BookmarkFolder]) -> dict[str, BookmarkFolder]:
-    """按根节点名称独立合并多个文档中的书签树。"""
-    names = []
-    for roots in root_sets:
-        for name in SUPPORTED_ROOTS:
-            if name in roots and name not in names:
-                names.append(name)
-    return {name: merge(*(roots[name] for roots in root_sets if name in roots)) for name in names}
+def _validate_chromium_json(path: Path) -> None:
+    _, roots = _read_roots(path)
+    if not any(isinstance(roots[n], dict) and roots[n].get("type") == "folder" and isinstance(roots[n].get("children"), list) for n in SUPPORTED_ROOTS if n in roots):
+        raise ValueError(f"bookmark file must contain at least one supported root: {path}")
+
+
+def merge_documents(*root_sets: dict[str, BookmarkFolder], strategy: str = "exact-url", cross_folder: bool = False, group_domain_min: int = 0) -> dict[str, BookmarkFolder]:
+    merged = {n: merge(*(r[n] for r in root_sets if n in r), strategy=strategy, cross_folder=cross_folder) for n in SUPPORTED_ROOTS if any(n in r for r in root_sets)}
+    if group_domain_min > 0:
+        from src.domain_ops import group_by_domain
+        merged = {n: group_by_domain(root, min_count=group_domain_min) for n, root in merged.items()}
+    return merged
 
 
 def output_documents(inputs: list[tuple[dict, dict[str, BookmarkFolder]]], merged: dict[str, BookmarkFolder]) -> list[dict]:
-    """为每个输入重建独立文档外壳，并写入一致的受支持根节点。"""
     results = []
-    for document, _ in inputs:
-        result = deepcopy(document)
-        roots = result.setdefault("roots", {})
-        for name, root in merged.items():
-            roots[name] = dump_json_folder(root)
-        results.append(result)
+    for doc, _ in inputs:
+        orig = doc.get("roots", {})
+        roots = {k: deepcopy(v) for k, v in orig.items() if k not in merged} if isinstance(orig, dict) else {}
+        roots.update({n: dump_json_folder(r) for n, r in merged.items()})
+        results.append({**{k: deepcopy(v) for k, v in doc.items() if k != "roots"}, "roots": roots})
     return results
-def write_bookmark_file(path: Path | str, document: dict, *, output: bool = False, in_place: bool = False, confirm: bool = False) -> tuple[Path, Path | None]:
-    """Safely write JSON using the shared atomic writer."""
-    target = Path(path)
-    def validate(candidate: Path) -> None:
-        load_chromium_file(candidate)
-    data = json.dumps(document, ensure_ascii=False, indent=4)
-    backup = atomic_write(target, data, validate, output=output, in_place=in_place, confirm=confirm)
-    return target, backup
 
-_BACKUP_RE = re.compile(r"^.+\.\d{8}_\d{6}_bookmark_backup(?:_\d+)?\.bak$")
+
+def write_bookmark_file(path: Path | str, document: dict, *, output: bool = False, in_place: bool = False, confirm: bool = False) -> tuple[Path, Path | None]:
+    target = Path(path)
+    return target, atomic_write(target, json.dumps(document, ensure_ascii=False, indent=4), _validate_chromium_json, output=output, in_place=in_place, confirm=confirm)
 
 
 def list_backups(directory: Path | str, start: datetime | None = None, end: datetime | None = None) -> list[Path]:
-    """列出目录中符合本工具命名规则且在时间范围内的备份。"""
     directory = Path(directory)
     if not directory.is_dir():
         raise NotADirectoryError(f"backup directory does not exist: {directory}")
-    result = []
-    for path in directory.iterdir():
-        if not path.is_file() or not _BACKUP_RE.match(path.name):
-            continue
-        match = re.search(r"\.(\d{8}_\d{6})_bookmark_backup", path.name)
-        if match is None:
-            continue
-        try:
-            stamp = datetime.strptime(match.group(1), "%Y%m%d_%H%M%S")
-        except ValueError:
-            continue
-        if start is not None and stamp < start:
-            continue
-        if end is not None and stamp > end:
-            continue
-        result.append(path)
-    return sorted(result)
+    out = []
+    for p in directory.iterdir():
+        if p.is_file() and (m := _BACKUP_RE.match(p.name)):
+            try:
+                stamp = datetime.strptime(m.group(1), "%Y%m%d_%H%M%S")
+            except ValueError:
+                continue
+            if (start is None or stamp >= start) and (end is None or stamp <= end):
+                out.append(p)
+    return sorted(out)
 
 
 def clean_backups(directory: Path | str, *, start: datetime | None = None, end: datetime | None = None, dry_run: bool = True, confirm: bool = False) -> list[Path]:
-    """按时间范围清理本工具备份；默认 dry-run，删除必须显式确认。"""
     backups = list_backups(directory, start, end)
     if not dry_run and confirm:
-        for path in backups:
-            path.unlink()
+        for p in backups:
+            p.unlink()
     return backups
