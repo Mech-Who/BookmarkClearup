@@ -1,58 +1,109 @@
-"""Chromium browser paths and profile discovery."""
-import os
-import sys
+"""Browser bookmark paths and automatic discovery for Chrome, Edge, and Safari."""
+from __future__ import annotations
+
+import os, sys
+from dataclasses import dataclass
 from pathlib import Path
 
-_PLATFORM_ROOTS = {
-    "win": {"chrome": Path("Google") / "Chrome" / "User Data", "edge": Path("Microsoft") / "Edge" / "User Data"},
+SUPPORTED_BROWSERS = ("chrome", "edge", "safari")
+
+_ROOTS = {
+    "win": {"chrome": Path("Google/Chrome/User Data"), "edge": Path("Microsoft/Edge/User Data")},
     "darwin": {"chrome": Path("Library/Application Support/Google/Chrome"), "edge": Path("Library/Application Support/Microsoft Edge")},
     "linux": {"chrome": Path("google-chrome"), "edge": Path("microsoft-edge")},
 }
 
 
-def _platform_key(platform: str) -> str:
-    """Normalize platform names to the path mapping keys."""
-    if platform.startswith("win"):
+@dataclass(frozen=True)
+class BookmarkSource:
+    browser: str
+    profile: str
+    path: Path
+    format: str
+
+    @property
+    def label(self) -> str:
+        names = {"chrome": "Chrome", "edge": "Edge", "safari": "Safari"}
+        return f"{names.get(self.browser, self.browser)} · {self.profile}"
+
+
+def _platform_key(platform: str | None) -> str:
+    plat = platform or sys.platform
+    if plat.startswith("win"):
         return "win"
-    if platform == "darwin":
+    if plat == "darwin":
         return "darwin"
-    if platform.startswith("linux"):
+    if plat.startswith("linux"):
         return "linux"
-    raise ValueError(f"unsupported platform: {platform}")
+    raise ValueError(f"unsupported platform: {plat}")
 
 
 def browser_user_data_dir(browser: str, *, platform: str | None = None, environ: dict | None = None, home: Path | str | None = None) -> Path:
-    """Return Chrome or Edge User Data path on Windows, macOS, or Linux."""
     browser = browser.lower()
-    variables = os.environ if environ is None else environ
-    if browser not in ("chrome", "edge"):
+    if browser not in SUPPORTED_BROWSERS:
         raise ValueError(f"unsupported Chromium browser: {browser}")
-    key = _platform_key(platform or sys.platform)
-    home_path = Path(home) if home is not None else Path(variables.get("HOME", Path.home()))
+    key = _platform_key(platform)
+    env = os.environ if environ is None else environ
+    home_p = Path(home) if home is not None else Path(env.get("HOME", Path.home()))
+    if browser == "safari":
+        if key == "darwin":
+            return home_p / "Library/Safari"
+        if key == "win":
+            appdata = env.get("APPDATA") or env.get("LOCALAPPDATA")
+            if not appdata:
+                raise EnvironmentError("APPDATA is required to locate Safari bookmarks")
+            return Path(appdata) / "Apple Computer/Safari"
+        raise FileNotFoundError("Safari is not available on Linux")
     if key == "win":
-        local = variables.get("LOCALAPPDATA")
-        if not local:
+        if not (local := env.get("LOCALAPPDATA")):
             raise EnvironmentError("LOCALAPPDATA is required to locate Chromium profiles")
-        return Path(local) / _PLATFORM_ROOTS[key][browser]
-    if key == "darwin":
-        return home_path / _PLATFORM_ROOTS[key][browser]
-    config = Path(variables.get("XDG_CONFIG_HOME", home_path / ".config"))
-    return config / _PLATFORM_ROOTS[key][browser]
+        return Path(local) / _ROOTS[key][browser]
+    return (home_p if key == "darwin" else Path(env.get("XDG_CONFIG_HOME", home_p / ".config"))) / _ROOTS[key][browser]
 
 
 def discover_profiles(browser: str, *, platform: str | None = None, environ: dict | None = None, home: Path | str | None = None) -> list[str]:
-    """List profile directories under User Data."""
+    browser = browser.lower()
     root = browser_user_data_dir(browser, platform=platform, environ=environ, home=home)
+    if browser == "safari":
+        if not (root / "Bookmarks.plist").is_file():
+            raise FileNotFoundError(f"Safari Bookmarks.plist does not exist: {root / 'Bookmarks.plist'}")
+        return ["Default"]
     if not root.is_dir():
         raise FileNotFoundError(f"Chromium User Data directory does not exist: {root}")
-    return sorted(path.name for path in root.iterdir() if path.is_dir() and (path.name == "Default" or path.name.startswith("Profile ") or (path / "Preferences").exists()))
+    return sorted(p.name for p in root.iterdir() if p.is_dir() and (p.name == "Default" or p.name.startswith("Profile ") or (p / "Preferences").exists()))
 
 
 def profile_bookmarks_path(browser: str, profile: str, *, platform: str | None = None, environ: dict | None = None, home: Path | str | None = None) -> Path:
-    """Return a profile's Bookmarks file path."""
-    if not profile or Path(profile).name != profile:
+    browser = browser.lower()
+    if not profile or profile in (".", "..") or "/" in profile or "\\" in profile or Path(profile).name != profile:
         raise ValueError(f"invalid Chromium profile name: {profile}")
-    path = browser_user_data_dir(browser, platform=platform, environ=environ, home=home) / profile / "Bookmarks"
+    root = browser_user_data_dir(browser, platform=platform, environ=environ, home=home)
+    if browser == "safari":
+        if profile != "Default":
+            raise ValueError(f"invalid Safari profile name: {profile}")
+        path = root / "Bookmarks.plist"
+        if not path.is_file():
+            raise FileNotFoundError(f"Safari Bookmarks.plist does not exist: {path}")
+        return path
+    path = root / profile / "Bookmarks"
     if not path.is_file():
         raise FileNotFoundError(f"Chromium profile Bookmarks does not exist: {path}")
     return path
+
+
+def discover_browser_sources(*, platform: str | None = None, environ: dict | None = None, home: Path | str | None = None) -> list[BookmarkSource]:
+    """Auto-detect all installed Chrome, Edge, and Safari bookmark files on this machine."""
+    sources: list[BookmarkSource] = []
+    for browser in SUPPORTED_BROWSERS:
+        try:
+            profiles = discover_profiles(browser, platform=platform, environ=environ, home=home)
+        except (OSError, ValueError):
+            continue
+        for profile in profiles:
+            try:
+                path = profile_bookmarks_path(browser, profile, platform=platform, environ=environ, home=home)
+            except (OSError, ValueError):
+                continue
+            fmt = "plist" if browser == "safari" else "json"
+            sources.append(BookmarkSource(browser=browser, profile=profile, path=path, format=fmt))
+    return sources

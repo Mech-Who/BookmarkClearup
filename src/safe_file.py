@@ -1,9 +1,7 @@
 """Shared atomic file writing primitives."""
 from __future__ import annotations
 
-import logging
-import os
-import tempfile
+import logging, os, tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -12,31 +10,17 @@ logger = logging.getLogger(__name__)
 
 
 def backup_path(path: Path) -> Path:
-    """Return a unique timestamped backup path beside path."""
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    candidate = path.with_name(f"{path.name}.{stamp}_bookmark_backup.bak")
-    index = 0
+    stamp, index = datetime.now().strftime("%Y%m%d_%H%M%S"), 0
     while True:
-        if index:
-            candidate = path.with_name(f"{path.name}.{stamp}_bookmark_backup_{index}.bak")
+        cand = path.with_name(f"{path.name}.{stamp}_bookmark_backup{f'_{index}' if index else ''}.bak")
         try:
-            os.link(path, candidate)
-            return candidate
+            os.link(path, cand)
+            return cand
         except FileExistsError:
             index += 1
 
 
-def atomic_write(
-    path: Path | str,
-    data: str,
-    validator: Callable[[Path], None],
-    *,
-    output: bool,
-    in_place: bool,
-    confirm: bool = False,
-) -> Path | None:
-    """Write atomically, validating a same-directory temp before link/replace."""
-    # 1. Validate target and create a same-directory temporary file.
+def atomic_write(path: Path | str, data: str | bytes, validator: Callable[[Path], None], *, output: bool, in_place: bool, confirm: bool = False) -> Path | None:
     target = Path(path)
     if output == in_place:
         raise ValueError("exactly one of output or in_place is required")
@@ -48,27 +32,29 @@ def atomic_write(
         raise PermissionError("explicit confirmation required")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".bookmarkclearup-", suffix=".tmp", dir=target.parent)
-    temporary = Path(name)
-    backup = None
+    tmp = Path(name)
     try:
-        # 2. Write and fsync the temporary file.
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        # 3. Validate the temporary file.
-        validator(temporary)
-        # 4. Create the backup and atomically commit the final file.
+        if isinstance(data, bytes):
+            with os.fdopen(fd, "wb") as s:
+                s.write(data)
+                s.flush()
+                os.fsync(s.fileno())
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as s:
+                s.write(data)
+                s.flush()
+                os.fsync(s.fileno())
+        validator(tmp)
         if in_place:
             backup = backup_path(target)
-            os.replace(temporary, target)
-        else:
-            os.link(temporary, target)
-            temporary.unlink()
-        return backup
+            os.replace(tmp, target)
+            return backup
+        os.link(tmp, target)
+        tmp.unlink()
+        return None
     except Exception:
         try:
-            temporary.unlink(missing_ok=True)
-        except OSError as cleanup_error:
-            logger.warning("cannot clean temporary file %s: %s", temporary, cleanup_error)
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("cannot clean temporary file %s: %s", tmp, exc)
         raise
