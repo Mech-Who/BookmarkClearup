@@ -1,36 +1,338 @@
-"""PySide6 desktop interface for BookmarkClearup."""
-
+"""PySide6 desktop interface for BookmarkClearup — Linear / Apple minimalist aesthetic."""
 from __future__ import annotations
 
-import io
-import re
+import io, re, tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDateTime, Qt, QThread, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QByteArray, QDateTime, QSize, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit,
-    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QRadioButton, QStackedWidget, QStyle, QTabWidget,
-    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDateTimeEdit, QFileDialog,
+    QFrame, QGraphicsDropShadowEffect, QGridLayout, QHBoxLayout, QLabel, QLayout,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
+    QStackedWidget, QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from src.bookmark_io import clean_backups, list_backups
-from src.chromium import discover_profiles
-from src.cli import main as cli_main
+from src.bookmark_io import clean_backups, list_backups, output_documents, write_bookmark_file
+from src.chromium import discover_browser_sources, discover_profiles
+from src.cli import _load_input, _path_format, main as cli_main
+from src.domain_ops import apply_domain_selections, find_same_domain_groups
+from src.html_io import write_html_file
+from src.safari_io import build_safari_plist, write_safari_file
 
-_STATS = re.compile(
-    r"base=(?P<base>\d+)\s+sources=(?P<sources>\d+)\s+"
-    r"new=(?P<added>-?\d+)\s+result=(?P<result>\d+)"
-)
+_STATS = re.compile(r"base=(?P<base>\d+)\s+sources=(?P<sources>\d+)\s+new=(?P<added>-?\d+)\s+result=(?P<result>\d+)")
+
+# Crisp 1.75px-stroke Lucide-style inline SVG icons
+_ICONS = {
+    "logo": '<svg viewBox="0 0 24 24" fill="none"><rect width="24" height="24" rx="6" fill="#18181B"/><path d="M7.5 6.5h9a1 1 0 0 1 1 1v10l-5.5-3.2L6.5 17.5v-10a1 1 0 0 1 1-1Z" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg>',
+    "merge": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>',
+    "globe": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18 13.5 13.5 0 0 1 0-18Z"/></svg>',
+    "archive": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
+    "radar": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10"/><path d="M12 6a6 6 0 1 0 6 6"/><circle cx="12" cy="12" r="2"/><path d="m13.4 10.6 6.2-6.2"/></svg>',
+    "folder": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
+    "plus": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    "trash": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></svg>',
+    "refresh": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>',
+    "play": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4" fill="{c}"/></svg>',
+    "search": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+    "download": '<svg viewBox="0 0 24 24" fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>',
+}
+
+
+def _svg_pixmap(name: str, size: int = 16, color: str = "#52525B") -> QPixmap:
+    svg = _ICONS[name].replace("{c}", color).encode("utf-8")
+    pm = QPixmap(size * 2, size * 2)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    QSvgRenderer(QByteArray(svg)).render(p)
+    p.end()
+    pm.setDevicePixelRatio(2.0)
+    return pm
+
+
+def _svg_icon(name: str, size: int = 16, color: str = "#52525B") -> QIcon:
+    return QIcon(_svg_pixmap(name, size, color))
+
+
+def _ensure_qss_assets() -> tuple[str, str]:
+    """Write two tiny vector SVGs for QComboBox chevron and QCheckBox checkmark."""
+    d = Path(tempfile.gettempdir()) / "bookmarkclearup_ui_assets"
+    d.mkdir(exist_ok=True)
+    chev = d / "chevron.svg"
+    chk = d / "check.svg"
+    if not chev.exists():
+        chev.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="m4.5 6.5 3.5 3.5 3.5-3.5" stroke="#71717A" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>', encoding="utf-8")
+    if not chk.exists():
+        chk.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="m3.5 8.2 3 3 6-6.2" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>', encoding="utf-8")
+    return chev.as_posix(), chk.as_posix()
+
+
+def _build_stylesheet() -> str:
+    chev, chk = _ensure_qss_assets()
+    return f"""
+* {{ outline: none; }}
+QMainWindow, QWidget#root {{ background: #FFFFFF; color: #09090B; }}
+QWidget {{
+    font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
+    font-size: 13px;
+    color: #18181B;
+}}
+QFrame#sidebar {{
+    background: #F5F5F7;
+    border-right: 1px solid #E6E6EA;
+}}
+QLabel#brandTitle {{ font-size: 14px; font-weight: 700; color: #09090B; }}
+QLabel#brandVersion {{
+    font-size: 10px; font-weight: 600; color: #71717A;
+    background: #EAEAEF; border-radius: 4px; padding: 1px 5px;
+}}
+QLabel#navSection {{ font-size: 11px; font-weight: 600; color: #8E8E93; padding: 6px 10px 4px 10px; }}
+QPushButton#navItem {{
+    text-align: left;
+    padding: 9px 12px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #52525B;
+    font-weight: 500;
+    font-size: 13px;
+}}
+QPushButton#navItem:hover {{ background: #EBEBF0; color: #09090B; }}
+QPushButton#navItem[active="true"] {{
+    background: #FFFFFF;
+    border: 1px solid #E4E4E8;
+    color: #09090B;
+    font-weight: 600;
+}}
+QFrame#sidebarCard {{
+    background: #FFFFFF;
+    border: 1px solid #E6E6EA;
+    border-radius: 10px;
+}}
+QLabel#pageTitle {{ font-size: 22px; font-weight: 700; color: #09090B; }}
+QLabel#pageSub {{ font-size: 12px; color: #71717A; }}
+QLabel#kicker {{ font-size: 11px; font-weight: 700; color: #71717A; }}
+QLabel#field {{ font-size: 12px; font-weight: 600; color: #3F3F46; }}
+QLabel#muted {{ font-size: 12px; color: #71717A; }}
+QLabel#safePill {{
+    background: #EBEBEF; color: #3F3F46;
+    border: 0; border-radius: 8px;
+    padding: 6px 10px; font-size: 11px; font-weight: 600;
+}}
+QFrame#hairline {{ background: #EFEFF2; max-height: 1px; min-height: 1px; border: 0; }}
+QFrame#vdivider {{ background: #EAEAEF; max-width: 1px; min-width: 1px; border: 0; }}
+QFrame#metricBar, QFrame#groupBox {{
+    background: #FAFAFB;
+    border: 1px solid #EBEBEF;
+    border-radius: 12px;
+}}
+QLabel#statName {{ font-size: 11px; font-weight: 500; color: #71717A; }}
+QLabel#statValue {{
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 22px; font-weight: 700; color: #09090B;
+}}
+QLabel#statValueAccent {{
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 22px; font-weight: 700; color: #2563EB;
+}}
+QFrame#segmented {{
+    background: #F4F4F6;
+    border-radius: 9px;
+    padding: 3px;
+}}
+QRadioButton#segBtn {{
+    background: transparent;
+    color: #71717A;
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-weight: 500;
+    font-size: 12px;
+}}
+QRadioButton#segBtn::indicator {{ width: 0px; height: 0px; }}
+QRadioButton#segBtn:hover {{ color: #18181B; }}
+QRadioButton#segBtn:checked {{
+    background: #FFFFFF;
+    color: #09090B;
+    font-weight: 600;
+}}
+QPushButton#subTab {{
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    padding: 5px 12px;
+    color: #71717A;
+    font-size: 12px;
+    font-weight: 500;
+}}
+QPushButton#subTab[active="true"] {{
+    background: #FFFFFF;
+    color: #09090B;
+    font-weight: 600;
+}}
+QLineEdit, QComboBox, QDateTimeEdit, QSpinBox {{
+    background: #FFFFFF;
+    border: 1px solid #E4E4E7;
+    border-radius: 8px;
+    padding: 6px 10px;
+    min-height: 20px;
+    color: #09090B;
+}}
+QLineEdit:hover, QComboBox:hover, QDateTimeEdit:hover, QSpinBox:hover {{ border-color: #D4D4D8; }}
+QLineEdit:focus, QComboBox:focus, QDateTimeEdit:focus, QSpinBox:focus {{ border: 1.5px solid #2563EB; }}
+QComboBox::drop-down, QDateTimeEdit::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 24px;
+    border: 0;
+    background: transparent;
+}}
+QComboBox::down-arrow, QDateTimeEdit::down-arrow {{
+    image: url({chev});
+    width: 14px;
+    height: 14px;
+}}
+QSpinBox::up-button, QSpinBox::down-button {{ border: 0; width: 16px; background: transparent; }}
+QComboBox QAbstractItemView {{
+    background: #FFFFFF;
+    border: 1px solid #E4E4E7;
+    border-radius: 8px;
+    padding: 4px;
+    selection-background-color: #F4F4F5;
+    selection-color: #09090B;
+}}
+QListWidget, QTreeWidget {{
+    background: #FFFFFF;
+    border: 1px solid #EBEBEF;
+    border-radius: 10px;
+    padding: 4px;
+    alternate-background-color: #FAFAFB;
+}}
+QListWidget::item, QTreeWidget::item {{
+    padding: 7px 8px;
+    border-radius: 6px;
+}}
+QListWidget::item:hover, QTreeWidget::item:hover {{ background: #F4F4F6; }}
+QListWidget::item:selected, QTreeWidget::item:selected {{ background: #EFF6FF; color: #1D4ED8; }}
+QHeaderView::section {{
+    background: #FAFAFB;
+    color: #71717A;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 8px 10px;
+    border: 0;
+    border-bottom: 1px solid #EBEBEF;
+}}
+QPlainTextEdit {{
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 12px;
+    background: #FAFAFB;
+    border: 1px solid #EBEBEF;
+    border-radius: 10px;
+    padding: 12px;
+    color: #3F3F46;
+}}
+QPushButton {{
+    min-height: 32px;
+    padding: 4px 12px;
+    border: 1px solid #E4E4E7;
+    border-radius: 8px;
+    background: #FFFFFF;
+    color: #27272A;
+    font-weight: 500;
+    font-size: 12px;
+}}
+QPushButton:hover {{ background: #F4F4F5; border-color: #D4D4D8; color: #09090B; }}
+QPushButton:disabled {{ background: #FAFAFA; color: #A1A1AA; border-color: #EBEBEF; }}
+QPushButton#primary {{
+    min-height: 38px;
+    padding: 4px 16px;
+    background: #18181B;
+    color: #FFFFFF;
+    border: 0;
+    border-radius: 9px;
+    font-weight: 600;
+    font-size: 13px;
+}}
+QPushButton#primary:hover {{ background: #27272A; }}
+QPushButton#primary:pressed {{ background: #09090B; }}
+QPushButton#primary:disabled {{ background: #A1A1AA; color: #F4F4F5; }}
+QPushButton#danger {{
+    min-height: 34px;
+    background: #FFF1F2;
+    color: #E11D48;
+    border: 1px solid #FECDD3;
+    border-radius: 8px;
+    font-weight: 600;
+}}
+QPushButton#danger:hover {{ background: #E11D48; color: #FFFFFF; border-color: #E11D48; }}
+QPushButton#danger:disabled {{ background: #FAFAFA; color: #A1A1AA; border-color: #EBEBEF; }}
+QToolButton {{
+    min-width: 30px; min-height: 30px;
+    padding: 0 8px;
+    border: 1px solid #E4E4E7;
+    border-radius: 8px;
+    background: #FFFFFF;
+    color: #52525B;
+    font-size: 12px; font-weight: 500;
+}}
+QToolButton:hover {{ background: #F4F4F5; border-color: #D4D4D8; color: #09090B; }}
+QCheckBox {{ spacing: 7px; color: #3F3F46; font-size: 12px; }}
+QCheckBox::indicator {{
+    width: 15px; height: 15px;
+    border: 1.5px solid #D4D4D8;
+    border-radius: 4px;
+    background: #FFFFFF;
+}}
+QCheckBox::indicator:hover {{ border-color: #2563EB; }}
+QCheckBox::indicator:checked {{
+    border-color: #18181B;
+    background: #18181B;
+    image: url({chk});
+}}
+QLabel#warning {{
+    background: #FFFBEB; color: #92400E;
+    border: 1px solid #FDE68A; border-radius: 8px;
+    padding: 9px 11px; font-size: 12px;
+}}
+QScrollArea#cleanScroll, QWidget#cleanScrollContent {{ background: transparent; border: 0; }}
+QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: #D4D4D8; border-radius: 3px; min-height: 28px; }}
+QScrollBar::handle:vertical:hover {{ background: #A1A1AA; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar:horizontal {{ background: transparent; height: 6px; margin: 2px; }}
+QScrollBar::handle:horizontal {{ background: #D4D4D8; border-radius: 3px; min-width: 28px; }}
+"""
+
+
+def _pack(cls, items, parent=None, *, margins=None, spacing=None):
+    lay = cls(parent) if parent is not None else cls()
+    if margins is not None:
+        lay.setContentsMargins(*margins)
+    if spacing is not None:
+        lay.setSpacing(spacing)
+    for item in items:
+        if item is None:
+            lay.addStretch()
+        elif isinstance(item, tuple):
+            (lay.addLayout if isinstance(item[0], QLayout) else lay.addWidget)(*item)
+        else:
+            (lay.addLayout if isinstance(item, QLayout) else lay.addWidget)(item)
+    return lay
+
+
+def _combo(items, idx: int = 0) -> QComboBox:
+    c = QComboBox()
+    for text, data in items:
+        c.addItem(text, data)
+    c.setCurrentIndex(idx)
+    return c
 
 
 class CommandThread(QThread):
-    """Run the existing CLI contract without blocking the window."""
-
     completed = Signal(int, str, str)
 
     def __init__(self, arguments: list[str], parent: QWidget | None = None) -> None:
@@ -38,350 +340,490 @@ class CommandThread(QThread):
         self.arguments = arguments
 
     def run(self) -> None:
-        """Capture CLI output and return a stable result."""
-        stdout, stderr = io.StringIO(), io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         try:
-            with redirect_stdout(stdout), redirect_stderr(stderr):
+            with redirect_stdout(out), redirect_stderr(err):
                 code = cli_main(self.arguments)
         except SystemExit as exc:
             code = int(exc.code or 0)
         except Exception as exc:
-            code = 1
-            stderr.write(f"error: {exc}\n")
-        self.completed.emit(code, stdout.getvalue(), stderr.getvalue())
+            code, _ = 1, err.write(f"error: {exc}\n")
+        self.completed.emit(code, out.getvalue(), err.getvalue())
 
 
 class MainWindow(QMainWindow):
-    """Bookmark merge workbench and backup manager."""
-
     def __init__(self) -> None:
         super().__init__()
         self.command_thread: CommandThread | None = None
+        self._domain_doc = None
         self.setWindowTitle("BookmarkClearup")
-        self.resize(1180, 760)
-        self.setMinimumSize(1000, 680)
-        self._style()
+        self.resize(1220, 780)
+        self.setMinimumSize(1020, 680)
+        self.setStyleSheet(_build_stylesheet())
         self._build()
+        self.refresh_detected_browsers()
         self._input_changed()
         self._output_changed()
-        self._status("等待操作")
+        self._status("就绪 · 默认安全预览")
 
-    def _style(self) -> None:
-        """Apply the restrained, work-focused visual system."""
-        self.setStyleSheet("""
-        QMainWindow,QWidget#workspace{background:#F4F6F8;color:#17202A}
-        QWidget{font-family:"Microsoft YaHei UI","Segoe UI";font-size:13px}
-        QFrame#header{background:#FFF;border-bottom:1px solid #DDE3E8}
-        QLabel#title{font-family:"Segoe UI","Microsoft YaHei UI";font-size:24px;font-weight:700}
-        QLabel#muted{color:#66727D} QLabel#badge{background:#E4F4F1;color:#11685F;
-        border:1px solid #B7DED8;border-radius:8px;padding:6px 10px;font-weight:600}
-        QTabWidget::pane{border:0} QTabBar::tab{padding:10px 18px;color:#66727D;
-        border-bottom:2px solid transparent} QTabBar::tab:selected{color:#167D73;
-        border-bottom:2px solid #167D73;font-weight:700}
-        QFrame#panel{background:#FFF;border:1px solid #DDE3E8;border-radius:8px}
-        QLabel#section{font-size:14px;font-weight:700} QLabel#field{color:#4B5965;font-weight:600}
-        QLineEdit,QComboBox,QListWidget,QTreeWidget,QPlainTextEdit,QDateTimeEdit{
-        background:#FFF;border:1px solid #C9D2D9;border-radius:6px;padding:7px;
-        selection-background-color:#167D73} QLineEdit:focus,QComboBox:focus,
-        QListWidget:focus,QTreeWidget:focus,QPlainTextEdit:focus{border:2px solid #167D73}
-        QPushButton{min-height:34px;padding:4px 14px;border:1px solid #C9D2D9;
-        border-radius:6px;background:#FFF} QPushButton:hover{border-color:#167D73;color:#11685F}
-        QPushButton#primary{min-height:42px;background:#167D73;color:#FFF;border:0;font-weight:700}
-        QPushButton#danger{background:#B7443E;color:#FFF;border:0;font-weight:700}
-        QToolButton{min-width:32px;min-height:32px;border:1px solid #C9D2D9;
-        border-radius:6px;background:#FFF} QToolButton:hover{background:#EEF8F6;border-color:#167D73}
-        QFrame#stat{background:#FFF;border:1px solid #DDE3E8;border-radius:6px}
-        QLabel#statName{color:#66727D;font-size:11px} QLabel#statValue{
-        font-family:"Cascadia Mono",Consolas;font-size:22px;font-weight:700}
-        QPlainTextEdit{font-family:"Cascadia Mono",Consolas;background:#F9FAFB}
-        QLabel#warning{background:#FFF4DE;color:#8C570D;border:1px solid #E7C98F;
-        border-radius:6px;padding:8px}
-        """)
+    def _icon_btn(self, icon_name: str, text: str, tip: str, cb, *, primary: bool = False) -> QPushButton:
+        color = "#FFFFFF" if primary else "#52525B"
+        b = QPushButton(text, objectName="primary" if primary else "")
+        b.setIcon(_svg_icon(icon_name, 15, color))
+        b.setIconSize(QSize(15, 15))
+        b.setToolTip(tip)
+        b.clicked.connect(cb)
+        return b
+
+    def _tool(self, icon_name: str, tip: str, cb, text: str = "") -> QToolButton:
+        b = QToolButton(text=text, toolTip=tip)
+        b.setIcon(_svg_icon(icon_name, 14, "#52525B"))
+        b.setIconSize(QSize(14, 14))
+        if text:
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        b.clicked.connect(cb)
+        return b
+
+    def _field(self, text: str, widget: QWidget) -> QWidget:
+        box = QWidget()
+        _pack(QVBoxLayout, [QLabel(text, objectName="field"), widget], box, margins=(0, 0, 0, 0), spacing=4)
+        return box
 
     def _build(self) -> None:
-        """Build header, merge tab, backup tab, and status bar."""
-        root = QWidget(objectName="workspace")
-        outer = QVBoxLayout(root)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        header = QFrame(objectName="header")
-        header.setFixedHeight(72)
-        row = QHBoxLayout(header)
-        name = QVBoxLayout()
-        title = QLabel("BookmarkClearup", objectName="title")
-        subtitle = QLabel("书签整理工作台", objectName="muted")
-        name.addWidget(title)
-        name.addWidget(subtitle)
-        row.addLayout(name)
-        row.addStretch()
-        row.addWidget(QLabel("安全模式 · 默认预览", objectName="badge"))
-        outer.addWidget(header)
+        root = QWidget(objectName="root")
+        sidebar = QFrame(objectName="sidebar")
+        sidebar.setFixedWidth(224)
 
-        self.tabs = QTabWidget()
-        self.tabs.setDocumentMode(True)
-        self.tabs.addTab(self._merge_tab(), "合并书签")
-        self.tabs.addTab(self._backup_tab(), "备份管理")
-        outer.addWidget(self.tabs, 1)
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(_svg_pixmap("logo", 26))
+        brand = _pack(QHBoxLayout, [logo_lbl, QLabel("BookmarkClearup", objectName="brandTitle"), None, QLabel("0.1", objectName="brandVersion")], spacing=8)
+
+        self._nav_buttons: list[QPushButton] = []
+        nav_items = (("merge", "合并书签"), ("globe", "同域名对比"), ("archive", "备份管理"))
+        nav_widgets = []
+        for idx, (icon_name, label) in enumerate(nav_items):
+            btn = QPushButton(f"  {label}", objectName="navItem")
+            btn.setIcon(_svg_icon(icon_name, 16, "#18181B" if idx == 0 else "#71717A"))
+            btn.setIconSize(QSize(16, 16))
+            btn.setProperty("iconName", icon_name)
+            btn.clicked.connect(lambda _=False, i=idx: self._switch_page(i))
+            self._nav_buttons.append(btn)
+            nav_widgets.append(btn)
+
+        # Sidebar detected-browsers card
+        self.sidebar_browsers_card = QFrame(objectName="sidebarCard")
+        self.sidebar_browsers_label = QLabel("正在检测本机浏览器…", objectName="muted", wordWrap=True)
+        _pack(QVBoxLayout, [
+            QLabel("本机已识别", objectName="kicker"),
+            self.sidebar_browsers_label,
+        ], self.sidebar_browsers_card, margins=(12, 10, 12, 10), spacing=4)
+
+        self.status_text = QLabel(objectName="muted", wordWrap=True)
+
+        _pack(QVBoxLayout, [
+            brand,
+            QLabel("工作区", objectName="navSection"),
+            *nav_widgets,
+            None,
+            self.sidebar_browsers_card,
+            QLabel("● 安全模式 · 默认仅预览", objectName="safePill"),
+            self.status_text,
+        ], sidebar, margins=(14, 18, 14, 16), spacing=6)
+
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._merge_tab())
+        self.pages.addWidget(self._domain_tab())
+        self.pages.addWidget(self._backup_tab())
+        self.tabs = self.pages  # compatibility alias
+
+        _pack(QHBoxLayout, [sidebar, (self.pages, 1)], root, margins=(0, 0, 0, 0), spacing=0)
         self.setCentralWidget(root)
-        self.status_text = QLabel()
-        self.statusBar().addWidget(self.status_text, 1)
+        self._switch_page(0)
+
+    def _switch_page(self, index: int) -> None:
+        self.pages.setCurrentIndex(index)
+        for i, btn in enumerate(self._nav_buttons):
+            active = i == index
+            btn.setProperty("active", "true" if active else "false")
+            btn.setIcon(_svg_icon(btn.property("iconName"), 16, "#09090B" if active else "#71717A"))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
 
     def _merge_tab(self) -> QWidget:
         page = QWidget()
-        row = QHBoxLayout(page)
-        row.setContentsMargins(24, 18, 24, 22)
-        row.setSpacing(18)
-        left = QFrame(objectName="panel")
-        left.setFixedWidth(410)
-        form = QVBoxLayout(left)
-        form.setContentsMargins(20, 18, 20, 18)
-        form.addWidget(self._label("输入来源", "section"))
+        self.detect_fill_btn = self._icon_btn("radar", "自动识别本机浏览器", "扫描本机 Chrome / Edge / Safari 书签并自动填入", self.auto_fill_detected_browsers)
+        header = _pack(QHBoxLayout, [
+            _pack(QVBoxLayout, [QLabel("合并书签", objectName="pageTitle"), QLabel("安全合并 Chrome、Edge、Safari 与导出的书签文件，自动去重并保留目录结构", objectName="pageSub")], spacing=2),
+            None,
+            self.detect_fill_btn,
+        ])
 
-        modes = QHBoxLayout()
-        self.file_radio, self.profile_radio = QRadioButton("文件"), QRadioButton("浏览器配置")
-        self.file_radio.setChecked(True)
-        group = QButtonGroup(self)
-        group.addButton(self.file_radio)
-        group.addButton(self.profile_radio)
-        modes.addWidget(self.file_radio)
-        modes.addWidget(self.profile_radio)
-        modes.addStretch()
-        form.addLayout(modes)
+        # Unified Linear-style horizontal metric strip
+        metric_bar = QFrame(objectName="metricBar")
+        metric_bar.setFixedHeight(74)
+        self.stat_values = {}
+        metric_items = []
+        for idx, (k, label, accent) in enumerate((("base", "基准书签", False), ("sources", "来源书签", False), ("added", "预计新增", True), ("result", "合并后总计", False))):
+            if idx:
+                metric_items.append(QFrame(objectName="vdivider"))
+            val = QLabel("—", objectName="statValueAccent" if accent else "statValue")
+            self.stat_values[k] = val
+            metric_items.append((_pack(QVBoxLayout, [QLabel(label, objectName="statName"), val], margins=(18, 10, 18, 10), spacing=2), 1))
+        _pack(QHBoxLayout, metric_items, metric_bar, margins=(0, 6, 0, 6), spacing=0)
+
+        # Left column: Segmented source switcher + grouped settings + Obsidian CTA
+        left_col = QWidget()
+        left_col.setFixedWidth(410)
+        seg = QFrame(objectName="segmented")
+        self.file_radio = QRadioButton("本地文件", objectName="segBtn", checked=True)
+        self.profile_radio = QRadioButton("浏览器配置", objectName="segBtn")
+        grp = QButtonGroup(self)
+        for b in (self.file_radio, self.profile_radio):
+            grp.addButton(b)
+        _pack(QHBoxLayout, [(self.file_radio, 1), (self.profile_radio, 1)], seg, margins=(3, 3, 3, 3), spacing=4)
 
         self.input_stack = QStackedWidget()
         self.input_stack.addWidget(self._file_inputs())
         self.input_stack.addWidget(self._profile_inputs())
-        form.addWidget(self.input_stack)
-        form.addWidget(self._line())
-        form.addWidget(self._label("输出设置", "section"))
 
-        self.output_combo = QComboBox()
-        for text, data in (
-            ("仅预览", "preview"), ("保存单一结果", "single"),
-            ("生成独立结果", "directory"), ("覆盖基准文件", "inplace"),
-        ):
-            self.output_combo.addItem(text, data)
-        form.addWidget(self._field("操作方式", self.output_combo))
-        self.format_combo = QComboBox()
-        self.format_combo.addItem("自动识别", None)
-        self.format_combo.addItem("JSON", "json")
-        self.format_combo.addItem("HTML", "html")
-        form.addWidget(self._field("输出格式", self.format_combo))
+        # Grouped settings card (Apple Settings style)
+        settings_card = QFrame(objectName="groupBox")
+        self.strategy_combo = _combo((("精确 URL 去重", "exact-url"), ("归一化 URL 去重", "normalized-url")))
+        self.cross_folder_check = QCheckBox("跨目录去重")
+        self.group_domain_check = QCheckBox("按域名归类 ≥")
+        self.group_domain_spin = QSpinBox(minimum=2, maximum=99, value=2, enabled=False)
+        self.group_domain_spin.setFixedWidth(58)
+        self.group_domain_check.toggled.connect(self.group_domain_spin.setEnabled)
 
-        self.destination_edit = QLineEdit()
-        self.destination_button = self._tool(
-            QStyle.StandardPixmap.SP_DirOpenIcon, "选择输出位置", self._browse_output
-        )
-        dest_row = QHBoxLayout()
-        dest_row.addWidget(self.destination_edit, 1)
-        dest_row.addWidget(self.destination_button)
-        self.destination_box = QWidget()
-        dest = QVBoxLayout(self.destination_box)
-        dest.setContentsMargins(0, 0, 0, 0)
-        self.destination_label = self._label("输出位置", "field")
-        dest.addWidget(self.destination_label)
-        dest.addLayout(dest_row)
-        form.addWidget(self.destination_box)
-        self.warning = QLabel("覆盖会先生成时间命名备份，并要求再次确认。", objectName="warning")
-        self.warning.setWordWrap(True)
-        form.addWidget(self.warning)
-        form.addStretch()
-        self.run_button = QPushButton("预览合并", objectName="primary")
-        self.run_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
-        self.run_button.clicked.connect(self._run)
-        form.addWidget(self.run_button)
-        row.addWidget(left)
+        self.output_combo = _combo((("仅预览（不写入）", "preview"), ("保存单一结果", "single"), ("生成独立结果", "directory"), ("覆盖基准文件", "inplace")))
+        self.format_combo = _combo((("自动识别", None), ("JSON", "json"), ("HTML", "html")))
+        self.destination_edit = QLineEdit(placeholderText="选择保存文件或目录")
+        self.destination_label, self.destination_box = QLabel("输出位置", objectName="field"), QWidget()
+        _pack(QVBoxLayout, [
+            self.destination_label,
+            _pack(QHBoxLayout, [(self.destination_edit, 1), self._tool("folder", "选择输出位置", self._browse_output)], spacing=6),
+        ], self.destination_box, margins=(0, 0, 0, 0), spacing=4)
+        self.warning = QLabel("覆盖前会自动生成时间命名备份，并需要再次确认。", objectName="warning", wordWrap=True)
 
-        right = QVBoxLayout()
-        self.stat_values: dict[str, QLabel] = {}
-        stats = QHBoxLayout()
-        for key, text in (("base", "Base"), ("sources", "Sources"), ("added", "Added"), ("result", "Result")):
-            card = QFrame(objectName="stat")
-            card.setFixedHeight(76)
-            box = QVBoxLayout(card)
-            box.addWidget(QLabel(text, objectName="statName"))
-            value = QLabel("—", objectName="statValue")
-            box.addWidget(value)
-            self.stat_values[key] = value
-            stats.addWidget(card, 1)
-        right.addLayout(stats)
-        result_tabs = QTabWidget()
-        self.summary = QTreeWidget()
-        self.summary.setHeaderLabels(["项目", "内容"])
-        self.summary.setRootIsDecorated(False)
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setPlaceholderText("运行记录将在此显示")
-        result_tabs.addTab(self.summary, "操作摘要")
-        result_tabs.addTab(self.log, "运行记录")
-        right.addWidget(result_tabs, 1)
-        row.addLayout(right, 1)
+        _pack(QVBoxLayout, [
+            self._field("去重策略", self.strategy_combo),
+            _pack(QHBoxLayout, [self.cross_folder_check, self.group_domain_check, self.group_domain_spin, None], spacing=8),
+            QFrame(objectName="hairline"),
+            _pack(QHBoxLayout, [(self._field("操作方式", self.output_combo), 1), (self._field("输出格式", self.format_combo), 1)], spacing=10),
+            self.destination_box,
+            self.warning,
+        ], settings_card, margins=(14, 12, 14, 12), spacing=9)
+
+        self.run_button = self._icon_btn("play", "预览合并", "执行书签合并", self._run, primary=True)
+
+        scroll = QScrollArea(objectName="cleanScroll", widgetResizable=True, frameShape=QFrame.Shape.NoFrame)
+        scroll_inner = QWidget(objectName="cleanScrollContent")
+        _pack(QVBoxLayout, [seg, self.input_stack, settings_card, None], scroll_inner, margins=(0, 0, 4, 4), spacing=12)
+        scroll.setWidget(scroll_inner)
+        _pack(QVBoxLayout, [(scroll, 1), self.run_button], left_col, margins=(0, 0, 0, 0), spacing=10)
+
+        # Right column: Segmented Summary / Logs view
+        right_col = QFrame(objectName="groupBox")
+        sub_seg = QFrame(objectName="segmented")
+        self._sub_btns = [QPushButton("操作摘要", objectName="subTab"), QPushButton("运行记录", objectName="subTab")]
+        _pack(QHBoxLayout, self._sub_btns, sub_seg, margins=(2, 2, 2, 2), spacing=2)
+        self._sub_stack = QStackedWidget()
+        self.summary = QTreeWidget(rootIsDecorated=False, alternatingRowColors=True)
+        self.summary.setHeaderLabels(["配置项", "当前值"])
+        self.log = QPlainTextEdit(readOnly=True, placeholderText="点击左下角按钮后，运行统计与日志将在此展示")
+        self._sub_stack.addWidget(self.summary)
+        self._sub_stack.addWidget(self.log)
+        for idx, b in enumerate(self._sub_btns):
+            b.clicked.connect(lambda _=False, i=idx: self._switch_subtab(i))
+        self._switch_subtab(0)
+        _pack(QVBoxLayout, [
+            _pack(QHBoxLayout, [sub_seg, None]),
+            (self._sub_stack, 1),
+        ], right_col, margins=(14, 12, 14, 14), spacing=10)
+
+        _pack(QVBoxLayout, [
+            header,
+            QFrame(objectName="hairline"),
+            metric_bar,
+            (_pack(QHBoxLayout, [left_col, (right_col, 1)], spacing=18), 1),
+        ], page, margins=(32, 24, 32, 24), spacing=16)
 
         self.file_radio.toggled.connect(self._input_changed)
         self.output_combo.currentIndexChanged.connect(self._output_changed)
-        self.format_combo.currentIndexChanged.connect(self._summary)
-        self.base_edit.textChanged.connect(self._summary)
-        self.destination_edit.textChanged.connect(self._summary)
+        for sig in (self.format_combo.currentIndexChanged, self.strategy_combo.currentIndexChanged, self.base_edit.textChanged, self.destination_edit.textChanged):
+            sig.connect(self._summary)
         return page
 
+    def _switch_subtab(self, idx: int) -> None:
+        self._sub_stack.setCurrentIndex(idx)
+        for i, b in enumerate(self._sub_btns):
+            b.setProperty("active", "true" if i == idx else "false")
+            b.style().unpolish(b)
+            b.style().polish(b)
+
     def _file_inputs(self) -> QWidget:
-        box = QWidget()
-        layout = QVBoxLayout(box)
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.addWidget(self._label("基准书签", "field"))
-        base_row = QHBoxLayout()
-        self.base_edit = QLineEdit()
-        self.base_edit.setPlaceholderText("选择 Bookmarks、JSON 或 HTML")
-        base_row.addWidget(self.base_edit, 1)
-        base_row.addWidget(self._tool(QStyle.StandardPixmap.SP_FileIcon, "选择基准文件", self._browse_base))
-        layout.addLayout(base_row)
-        arrow = QLabel("↓  合并")
-        arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        arrow.setStyleSheet("color:#167D73;font-weight:700;padding:4px")
-        layout.addWidget(arrow)
-        source_row = QHBoxLayout()
-        source_row.addWidget(self._label("来源书签", "field"))
-        source_row.addStretch()
-        source_row.addWidget(self._tool(QStyle.StandardPixmap.SP_FileDialogNewFolder, "添加来源文件", self._browse_sources))
-        source_row.addWidget(self._tool(QStyle.StandardPixmap.SP_TrashIcon, "移除来源文件", self._remove_sources))
-        layout.addLayout(source_row)
-        self.source_list = QListWidget()
-        self.source_list.setMinimumHeight(105)
-        layout.addWidget(self.source_list)
+        box = QFrame(objectName="groupBox")
+        self.base_edit = QLineEdit(placeholderText="选择 Bookmarks、JSON、HTML 或 Plist")
+        self.source_list = QListWidget(minimumHeight=76, maximumHeight=116, alternatingRowColors=True)
+        _pack(QVBoxLayout, [
+            QLabel("基准书签", objectName="field"),
+            _pack(QHBoxLayout, [(self.base_edit, 1), self._tool("folder", "选择基准文件", lambda: (p := QFileDialog.getOpenFileName(self, "选择基准书签", "", "书签文件 (Bookmarks *.json *.html *.htm *.plist);;所有文件 (*)")[0]) and self.base_edit.setText(p))], spacing=6),
+            _pack(QHBoxLayout, [
+                QLabel("来源书签", objectName="field"), None,
+                self._tool("plus", "添加来源文件", lambda: [self.add_source_path(p) for p in QFileDialog.getOpenFileNames(self, "添加来源书签", "", "书签文件 (Bookmarks *.json *.html *.htm *.plist);;所有文件 (*)")[0]], "添加"),
+                self._tool("trash", "移除选中来源", self._remove_sources),
+            ], spacing=6),
+            self.source_list,
+        ], box, margins=(14, 12, 14, 12), spacing=7)
         return box
 
     def _profile_inputs(self) -> QWidget:
-        box = QWidget()
+        box, browsers = QFrame(objectName="groupBox"), (("Chrome", "chrome"), ("Edge", "edge"), ("Safari", "safari"))
         grid = QGridLayout(box)
-        self.base_browser, self.source_browser = self._browser(), self._browser("edge")
+        grid.setContentsMargins(14, 12, 14, 12)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(7)
+        self.base_browser, self.source_browser = _combo(browsers, 0), _combo(browsers, 1)
         self.base_profile, self.source_profile = QComboBox(), QComboBox()
-        grid.addWidget(self._label("基准浏览器", "field"), 0, 0)
-        grid.addWidget(self._label("基准 Profile", "field"), 0, 1)
-        grid.addWidget(self.base_browser, 1, 0)
-        grid.addWidget(self.base_profile, 1, 1)
-        grid.addWidget(QLabel("↓  合并", alignment=Qt.AlignmentFlag.AlignCenter), 2, 0, 1, 2)
-        grid.addWidget(self._label("来源浏览器", "field"), 3, 0)
-        grid.addWidget(self._label("来源 Profile", "field"), 3, 1)
-        grid.addWidget(self.source_browser, 4, 0)
-        grid.addWidget(self.source_profile, 4, 1)
-        refresh = QPushButton("刷新 Profile")
-        refresh.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_BrowserReload))
-        refresh.clicked.connect(self.refresh_profiles)
-        grid.addWidget(refresh, 5, 0, 1, 2)
+        for r, c, w in ((0, 0, QLabel("基准浏览器", objectName="field")), (0, 1, QLabel("基准 Profile", objectName="field")), (1, 0, self.base_browser), (1, 1, self.base_profile), (2, 0, QLabel("来源浏览器", objectName="field")), (2, 1, QLabel("来源 Profile", objectName="field")), (3, 0, self.source_browser), (3, 1, self.source_profile)):
+            grid.addWidget(w, r, c)
+        refresh = self._icon_btn("refresh", "刷新本机 Profile", "重新扫描本机浏览器 Profile", self.refresh_profiles)
+        grid.addWidget(refresh, 4, 0, 1, 2)
         self.base_browser.currentIndexChanged.connect(self.refresh_profiles)
         self.source_browser.currentIndexChanged.connect(self.refresh_profiles)
         return box
 
-    def _backup_tab(self) -> QWidget:
+    def _domain_tab(self) -> QWidget:
         page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(24, 20, 24, 22)
-        layout.addWidget(self._label("备份管理", "section"))
-        top = QHBoxLayout()
-        self.backup_dir = QLineEdit()
-        self.backup_dir.setPlaceholderText("选择包含 bookmark_backup.bak 的目录")
-        top.addWidget(self.backup_dir, 1)
-        top.addWidget(self._tool(QStyle.StandardPixmap.SP_DirOpenIcon, "选择备份目录", self._browse_backup))
-        scan = QPushButton("扫描备份")
-        scan.clicked.connect(self.scan_backups)
-        top.addWidget(scan)
-        layout.addLayout(top)
-        times = QHBoxLayout()
-        self.start_check, self.end_check = QCheckBox("起始时间"), QCheckBox("结束时间")
-        self.start_time = QDateTimeEdit(QDateTime.currentDateTime().addMonths(-1))
-        self.end_time = QDateTimeEdit(QDateTime.currentDateTime())
-        for control in (self.start_time, self.end_time):
-            control.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
-            control.setCalendarPopup(True)
-            control.setEnabled(False)
-        self.start_check.toggled.connect(self.start_time.setEnabled)
-        self.end_check.toggled.connect(self.end_time.setEnabled)
-        for widget in (self.start_check, self.start_time, self.end_check, self.end_time):
-            times.addWidget(widget)
-        times.addStretch()
-        layout.addLayout(times)
-        self.backup_list = QListWidget()
-        self.backup_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
-        layout.addWidget(self.backup_list, 1)
-        foot = QHBoxLayout()
-        self.backup_count = QLabel("尚未扫描")
-        self.clean_button = QPushButton("清理列表中的备份", objectName="danger")
-        self.clean_button.setEnabled(False)
-        self.clean_button.clicked.connect(self.clean_scanned_backups)
-        foot.addWidget(self.backup_count)
-        foot.addStretch()
-        foot.addWidget(self.clean_button)
-        layout.addLayout(foot)
+        scan_btn = self._icon_btn("search", "扫描同域名", "扫描同域名不同后缀书签", self.scan_same_domains, primary=True)
+        header = _pack(QHBoxLayout, [
+            _pack(QVBoxLayout, [QLabel("同域名对比", objectName="pageTitle"), QLabel("列出相同域名但路径或端口不同的书签，由你自主决定保留、合并或归类", objectName="pageSub")], spacing=2),
+            None,
+            scan_btn,
+        ])
+
+        toolbar = QFrame(objectName="groupBox")
+        self.domain_source_combo = QComboBox()
+        self.domain_source_combo.currentIndexChanged.connect(self._domain_source_changed)
+        self.domain_file_edit = QLineEdit(placeholderText="或手动选择书签文件（Bookmarks / .json / .html / .plist）")
+        newest_btn = QPushButton("仅保留每组最新")
+        newest_btn.clicked.connect(self.keep_newest_per_domain)
+        all_btn = QPushButton("全部保留")
+        all_btn.clicked.connect(self.keep_all_domains)
+        _pack(QVBoxLayout, [
+            _pack(QHBoxLayout, [
+                QLabel("本机浏览器", objectName="field"), (self.domain_source_combo, 1),
+                self._tool("refresh", "重新检测本机浏览器", self.refresh_detected_browsers),
+                newest_btn, all_btn,
+            ], spacing=8),
+            _pack(QHBoxLayout, [
+                (self.domain_file_edit, 1),
+                self._tool("folder", "手动选择书签文件", lambda: (p := QFileDialog.getOpenFileName(self, "选择书签文件", "", "书签文件 (Bookmarks *.json *.html *.htm *.plist);;所有文件 (*)")[0]) and self._set_manual_domain_file(p), "浏览"),
+            ], spacing=8),
+        ], toolbar, margins=(14, 12, 14, 12), spacing=8)
+
+        self.domain_tree = QTreeWidget(alternatingRowColors=True)
+        self.domain_tree.setHeaderLabels(["域名 / 书签（勾选=保留）", "路径后缀", "所在目录", "完整 URL", "归入域名目录"])
+        self.domain_summary_label = QLabel("勾选要保留的书签，取消勾选即合并移除；顶层第 5 列可选择是否归入域名文件夹", objectName="muted")
+        self.domain_export_btn = self._icon_btn("download", "导出整理结果", "安全导出为新文件", self.export_domain_decisions, primary=True)
+        self.domain_export_btn.setEnabled(False)
+
+        _pack(QVBoxLayout, [
+            header,
+            QFrame(objectName="hairline"),
+            toolbar,
+            (self.domain_tree, 1),
+            _pack(QHBoxLayout, [self.domain_summary_label, None, self.domain_export_btn]),
+        ], page, margins=(32, 24, 32, 24), spacing=14)
         return page
 
-    def _label(self, text: str, name: str) -> QLabel:
-        return QLabel(text, objectName=name)
+    def _set_manual_domain_file(self, path: str) -> None:
+        self.domain_source_combo.setCurrentIndex(0)
+        self.domain_file_edit.setText(path)
 
-    def _field(self, text: str, widget: QWidget) -> QWidget:
-        box = QWidget()
-        layout = QVBoxLayout(box)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._label(text, "field"))
-        layout.addWidget(widget)
-        return box
+    def _domain_source_changed(self) -> None:
+        if hasattr(self, "domain_file_edit") and (detected := self.domain_source_combo.currentData()):
+            self.domain_file_edit.setText(str(detected))
 
-    def _line(self) -> QFrame:
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        return line
+    def refresh_detected_browsers(self) -> list:
+        """Scan installed Chrome, Edge, and Safari bookmark files on this machine."""
+        sources = discover_browser_sources()
+        if hasattr(self, "sidebar_browsers_label"):
+            if sources:
+                lines = [f"<span style='color:#10B981'>●</span> {s.label}" for s in sources]
+                self.sidebar_browsers_label.setText("<br>".join(lines))
+            else:
+                self.sidebar_browsers_label.setText("未检测到本地浏览器")
+        if hasattr(self, "domain_source_combo"):
+            self.domain_source_combo.blockSignals(True)
+            self.domain_source_combo.clear()
+            self.domain_source_combo.addItem("手动指定文件 / 基准书签", None)
+            for src in sources:
+                self.domain_source_combo.addItem(f"{src.label} ({src.path.name})", str(src.path))
+            if sources:
+                self.domain_source_combo.setCurrentIndex(1)
+                self.domain_file_edit.setText(str(sources[0].path))
+            self.domain_source_combo.blockSignals(False)
+        return sources
 
-    def _tool(self, icon: QStyle.StandardPixmap, tip: str, callback) -> QToolButton:
-        button = QToolButton()
-        button.setIcon(self.style().standardIcon(icon))
-        button.setToolTip(tip)
-        button.clicked.connect(callback)
-        return button
+    def auto_fill_detected_browsers(self) -> None:
+        """Auto-detect installed Chrome/Edge/Safari bookmarks and fill base + sources."""
+        sources = self.refresh_detected_browsers()
+        if not sources:
+            return self._status("未检测到本机 Chrome / Edge / Safari 书签文件", True)
+        self.file_radio.setChecked(True)
+        self.base_edit.setText(str(sources[0].path))
+        self.source_list.clear()
+        for src in sources[1:]:
+            self.add_source_path(src.path)
+        self._summary()
+        self._status(f"已自动识别 {len(sources)} 个本机浏览器书签")
 
-    def _browser(self, value: str = "chrome") -> QComboBox:
-        combo = QComboBox()
-        combo.addItem("Chrome", "chrome")
-        combo.addItem("Edge", "edge")
-        combo.setCurrentIndex(0 if value == "chrome" else 1)
-        return combo
+    def scan_same_domains(self) -> None:
+        raw = self.domain_file_edit.text().strip() or (self.domain_source_combo.currentData() or "") or self.base_edit.text().strip()
+        if not raw or not Path(raw).is_file():
+            return self._status("请选择有效的书签文件", True)
+        try:
+            self._domain_doc = _load_input(raw)
+        except (OSError, ValueError) as exc:
+            return self._status(str(exc), True)
+        self.domain_tree.clear()
+        total_groups, total_items = 0, 0
+        for rname, root in self._domain_doc.roots.items():
+            for grp in find_same_domain_groups(root):
+                total_groups += 1
+                total_items += len(grp.entries)
+                parent_it = QTreeWidgetItem(self.domain_tree, [f"{grp.domain}  ({len(grp.entries)} 条)", "", rname, "", "归入目录"])
+                parent_it.setFlags(parent_it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                parent_it.setCheckState(4, Qt.CheckState.Unchecked)
+                parent_it.setData(0, Qt.ItemDataRole.UserRole, (rname, grp.domain))
+                for e in grp.entries:
+                    child = QTreeWidgetItem(parent_it, [e.name, e.suffix, e.folder, e.url, ""])
+                    child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    child.setCheckState(0, Qt.CheckState.Checked)
+                    child.setData(0, Qt.ItemDataRole.UserRole, (rname, e.id, e.date_last_used, e.date_added))
+                parent_it.setExpanded(True)
+        for col in range(4):
+            self.domain_tree.resizeColumnToContents(col)
+        self.domain_summary_label.setText(f"发现 {total_groups} 个同域名不同后缀分组，共 {total_items} 条书签")
+        self.domain_export_btn.setEnabled(total_groups > 0)
+        self._status("同域名扫描完成")
 
-    def _browse_base(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择基准书签", "", "书签文件 (Bookmarks *.json *.html *.htm);;所有文件 (*)")
-        if path:
-            self.base_edit.setText(path)
+    def keep_newest_per_domain(self) -> None:
+        def _ts(item: QTreeWidgetItem) -> tuple[int, int]:
+            _, _, lu, da = item.data(0, Qt.ItemDataRole.UserRole)
+            return (int(lu) if str(lu).isdigit() else 0, int(da) if str(da).isdigit() else 0)
+        for i in range(self.domain_tree.topLevelItemCount()):
+            grp = self.domain_tree.topLevelItem(i)
+            children = [grp.child(j) for j in range(grp.childCount())]
+            if not children:
+                continue
+            best = max(children, key=_ts)
+            for c in children:
+                c.setCheckState(0, Qt.CheckState.Checked if c is best else Qt.CheckState.Unchecked)
 
-    def _browse_sources(self) -> None:
-        paths, _ = QFileDialog.getOpenFileNames(self, "添加来源书签", "", "书签文件 (Bookmarks *.json *.html *.htm);;所有文件 (*)")
-        for path in paths:
-            self.add_source_path(path)
+    def keep_all_domains(self) -> None:
+        for i in range(self.domain_tree.topLevelItemCount()):
+            grp = self.domain_tree.topLevelItem(i)
+            for j in range(grp.childCount()):
+                grp.child(j).setCheckState(0, Qt.CheckState.Checked)
+
+    def collect_domain_decisions(self) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+        remove_by_root: dict[str, set[str]] = {}
+        group_by_root: dict[str, set[str]] = {}
+        for i in range(self.domain_tree.topLevelItemCount()):
+            grp = self.domain_tree.topLevelItem(i)
+            rname, domain = grp.data(0, Qt.ItemDataRole.UserRole)
+            if grp.checkState(4) == Qt.CheckState.Checked:
+                group_by_root.setdefault(rname, set()).add(domain)
+            for j in range(grp.childCount()):
+                c = grp.child(j)
+                if c.checkState(0) == Qt.CheckState.Unchecked:
+                    _, pid, _, _ = c.data(0, Qt.ItemDataRole.UserRole)
+                    remove_by_root.setdefault(rname, set()).add(pid)
+        return remove_by_root, group_by_root
+
+    def export_domain_decisions(self, destination: str | Path | None = None) -> Path | None:
+        if self._domain_doc is None:
+            return None
+        if destination is None:
+            destination = QFileDialog.getSaveFileName(self, "导出同域名整理结果", "", "JSON (*.json);;HTML (*.html *.htm);;Safari Plist (*.plist)")[0]
+            if not destination:
+                return None
+        target = Path(destination)
+        remove_by_root, group_by_root = self.collect_domain_decisions()
+        updated = {
+            rname: apply_domain_selections(root, remove_ids=remove_by_root.get(rname), group_domains=group_by_root.get(rname))
+            for rname, root in self._domain_doc.roots.items()
+        }
+        fmt = _path_format(target) or self._domain_doc.format
+        try:
+            if fmt == "html":
+                write_html_file(target, updated["bookmark_bar"], output=True)
+            elif fmt == "plist":
+                write_safari_file(target, build_safari_plist(self._domain_doc.shell if self._domain_doc.format == "plist" else None, updated), output=True)
+            else:
+                doc = output_documents([(self._domain_doc.shell, self._domain_doc.roots)], updated)[0] if (self._domain_doc.shell is not None and self._domain_doc.format == "json") else {"version": "1", "roots": {"bookmark_bar": updated["bookmark_bar"].dumps_json()}}
+                write_bookmark_file(target, doc, output=True)
+        except (OSError, ValueError, FileExistsError) as exc:
+            self._status(str(exc), True)
+            return None
+        self._status(f"已导出整理结果：{target.name}")
+        return target
+
+    def _backup_tab(self) -> QWidget:
+        page = QWidget()
+        scan = self._icon_btn("search", "扫描备份", "扫描目录中的备份文件", self.scan_backups, primary=True)
+        header = _pack(QHBoxLayout, [
+            _pack(QVBoxLayout, [QLabel("备份管理", objectName="pageTitle"), QLabel("按时间范围筛选并安全清理自动生成的 *_bookmark_backup.bak 文件", objectName="pageSub")], spacing=2),
+            None,
+            scan,
+        ])
+        bar = QFrame(objectName="groupBox")
+        self.backup_dir = QLineEdit(placeholderText="选择包含 *_bookmark_backup.bak 的目录")
+        self.start_check, self.end_check = QCheckBox("起始时间"), QCheckBox("结束时间")
+        self.start_time, self.end_time = QDateTimeEdit(QDateTime.currentDateTime().addMonths(-1)), QDateTimeEdit(QDateTime.currentDateTime())
+        for chk, dt in ((self.start_check, self.start_time), (self.end_check, self.end_time)):
+            dt.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+            dt.setCalendarPopup(True)
+            dt.setEnabled(False)
+            chk.toggled.connect(dt.setEnabled)
+        _pack(QVBoxLayout, [
+            _pack(QHBoxLayout, [(self.backup_dir, 1), self._tool("folder", "选择备份目录", lambda: (p := QFileDialog.getExistingDirectory(self, "选择备份目录")) and self.backup_dir.setText(p), "选择目录")], spacing=8),
+            _pack(QHBoxLayout, [self.start_check, self.start_time, self.end_check, self.end_time, None], spacing=10),
+        ], bar, margins=(14, 12, 14, 12), spacing=8)
+
+        self.backup_list = QListWidget(selectionMode=QListWidget.SelectionMode.NoSelection, alternatingRowColors=True)
+        self.backup_count = QLabel("尚未扫描", objectName="muted")
+        self.clean_button = QPushButton("清理列表中的备份", objectName="danger", enabled=False)
+        self.clean_button.setIcon(_svg_icon("trash", 14, "#E11D48"))
+        self.clean_button.clicked.connect(self.clean_scanned_backups)
+        _pack(QVBoxLayout, [
+            header,
+            QFrame(objectName="hairline"),
+            bar,
+            (self.backup_list, 1),
+            _pack(QHBoxLayout, [self.backup_count, None, self.clean_button]),
+        ], page, margins=(32, 24, 32, 24), spacing=14)
+        return page
 
     def add_source_path(self, path: str | Path) -> None:
-        """Add a source file once."""
-        value = str(Path(path))
-        current = {self.source_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.source_list.count())}
-        if value not in current:
-            item = QListWidgetItem(Path(value).name or value)
-            item.setData(Qt.ItemDataRole.UserRole, value)
-            item.setToolTip(value)
-            self.source_list.addItem(item)
+        v = str(Path(path))
+        if v not in {self.source_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.source_list.count())}:
+            it = QListWidgetItem(Path(v).name or v)
+            it.setData(Qt.ItemDataRole.UserRole, v)
+            it.setToolTip(v)
+            self.source_list.addItem(it)
         self._summary()
 
     def _remove_sources(self) -> None:
-        for item in self.source_list.selectedItems():
-            self.source_list.takeItem(self.source_list.row(item))
+        for it in self.source_list.selectedItems():
+            self.source_list.takeItem(self.source_list.row(it))
         self._summary()
 
     def _browse_output(self) -> None:
-        if self.output_combo.currentData() == "single":
-            path, _ = QFileDialog.getSaveFileName(self, "保存结果", "", "JSON (*.json);;HTML (*.html *.htm)")
-        else:
-            path = QFileDialog.getExistingDirectory(self, "选择输出目录")
-        if path:
-            self.destination_edit.setText(path)
-
-    def _browse_backup(self) -> None:
-        path = QFileDialog.getExistingDirectory(self, "选择备份目录")
-        if path:
-            self.backup_dir.setText(path)
+        if p := (QFileDialog.getSaveFileName(self, "保存结果", "", "JSON (*.json);;HTML (*.html *.htm);;Safari Plist (*.plist)")[0] if self.output_combo.currentData() == "single" else QFileDialog.getExistingDirectory(self, "选择输出目录")):
+            self.destination_edit.setText(p)
 
     def _input_changed(self) -> None:
         self.input_stack.setCurrentIndex(0 if self.file_radio.isChecked() else 1)
@@ -390,29 +832,25 @@ class MainWindow(QMainWindow):
         self._summary()
 
     def _output_changed(self) -> None:
-        mode = self.output_combo.currentData()
-        self.destination_box.setVisible(mode in {"single", "directory"})
-        self.warning.setVisible(mode == "inplace")
-        self.run_button.setText({"preview": "预览合并", "single": "生成结果", "directory": "生成独立结果", "inplace": "确认并覆盖"}[mode])
-        self.destination_label.setText("输出文件" if mode == "single" else "输出目录")
+        m = self.output_combo.currentData()
+        self.destination_box.setVisible(m in {"single", "directory"})
+        self.warning.setVisible(m == "inplace")
+        self.run_button.setText({"preview": "预览合并", "single": "生成结果", "directory": "生成独立结果", "inplace": "确认并覆盖"}[m])
+        self.destination_label.setText("输出文件" if m == "single" else "输出目录")
         self._summary()
 
     def refresh_profiles(self) -> None:
-        """Scan Chrome and Edge profiles."""
-        for browsers, profiles in ((self.base_browser, self.base_profile), (self.source_browser, self.source_profile)):
-            profiles.clear()
+        for br, pr in ((self.base_browser, self.base_profile), (self.source_browser, self.source_profile)):
+            pr.clear()
             try:
-                names = discover_profiles(browsers.currentData())
+                for name in discover_profiles(br.currentData()):
+                    pr.addItem(name, name)
             except (OSError, ValueError) as exc:
-                profiles.addItem("未找到 Profile", None)
-                profiles.setToolTip(str(exc))
-                continue
-            for name in names:
-                profiles.addItem(name, name)
+                pr.addItem("未找到 Profile", None)
+                pr.setToolTip(str(exc))
         self._summary()
 
     def build_arguments(self) -> list[str]:
-        """Validate controls and build the existing CLI arguments."""
         args: list[str] = []
         if self.file_radio.isChecked():
             base = Path(self.base_edit.text().strip())
@@ -421,24 +859,27 @@ class MainWindow(QMainWindow):
             sources = [Path(self.source_list.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.source_list.count())]
             if not sources:
                 raise ValueError("请至少添加一个来源书签文件")
-            missing = next((path for path in sources if not path.is_file()), None)
-            if missing:
+            if missing := next((p for p in sources if not p.is_file()), None):
                 raise ValueError(f"来源文件不存在：{missing}")
-            args.extend(["--base", str(base), "--source", *(str(path) for path in sources)])
+            args.extend(["--base", str(base), "--source", *(str(p) for p in sources)])
         else:
-            base_profile, source_profile = self.base_profile.currentData(), self.source_profile.currentData()
-            if not base_profile or not source_profile:
+            bp, sp = self.base_profile.currentData(), self.source_profile.currentData()
+            if not bp or not sp:
                 raise ValueError("请选择有效的基准和来源 Profile")
-            args.extend(["--base-browser", self.base_browser.currentData(), "--base-profile", base_profile,
-                         "--source-browser", self.source_browser.currentData(), "--source-profile", source_profile])
-        if self.format_combo.currentData():
-            args.extend(["--output-format", self.format_combo.currentData()])
+            args.extend(["--base-browser", self.base_browser.currentData(), "--base-profile", bp, "--source-browser", self.source_browser.currentData(), "--source-profile", sp])
+        if (strat := self.strategy_combo.currentData()) and strat != "exact-url":
+            args.extend(["--strategy", strat])
+        if self.cross_folder_check.isChecked():
+            args.append("--cross-folder")
+        if self.group_domain_check.isChecked():
+            args.extend(["--group-by-domain", str(self.group_domain_spin.value())])
+        if fmt := self.format_combo.currentData():
+            args.extend(["--output-format", fmt])
         mode = self.output_combo.currentData()
         if mode in {"single", "directory"}:
-            destination = self.destination_edit.text().strip()
-            if not destination:
+            if not (dest := self.destination_edit.text().strip()):
                 raise ValueError("请选择输出位置")
-            args.extend(["--output" if mode == "single" else "--output-dir", destination])
+            args.extend(["--output" if mode == "single" else "--output-dir", dest])
         elif mode == "inplace":
             args.append("--in-place")
         return args
@@ -448,15 +889,10 @@ class MainWindow(QMainWindow):
             args = self.build_arguments()
         except ValueError as exc:
             self._status(str(exc), True)
-            QMessageBox.warning(self, "输入不完整", str(exc))
-            return
+            return QMessageBox.warning(self, "输入不完整", str(exc))
         if self.output_combo.currentData() == "inplace":
-            answer = QMessageBox.question(self, "确认覆盖", "将覆盖基准书签并生成备份。是否继续？",
-                                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                                          QMessageBox.StandardButton.Cancel)
-            if answer != QMessageBox.StandardButton.Yes:
-                self._status("已取消覆盖")
-                return
+            if QMessageBox.question(self, "确认覆盖", "将覆盖基准书签并生成备份。是否继续？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+                return self._status("已取消覆盖")
             args.append("--yes")
         self._summary()
         self.log.clear()
@@ -468,14 +904,12 @@ class MainWindow(QMainWindow):
         self.command_thread.start()
 
     def _completed(self, code: int, stdout: str, stderr: str) -> None:
-        """Render command output and restore controls."""
         for text in (stdout.strip(), stderr.strip()):
             if text:
                 self.log.appendPlainText(text)
-        match = _STATS.search(stdout)
-        if match:
-            for key in self.stat_values:
-                self.stat_values[key].setText(match.group(key))
+        if m := _STATS.search(stdout):
+            for k in self.stat_values:
+                self.stat_values[k].setText(m.group(k))
         self._status("操作完成" if code == 0 else f"操作失败（退出码 {code}）", code != 0)
         self.run_button.setEnabled(True)
         self.command_thread = None
@@ -484,77 +918,58 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "summary"):
             return
         self.summary.clear()
-        mode = "文件" if self.file_radio.isChecked() else "浏览器配置"
-        rows = [("输入方式", mode), ("操作", self.output_combo.currentText()), ("格式", self.format_combo.currentText())]
-        if self.file_radio.isChecked():
-            rows.insert(1, ("基准", self.base_edit.text().strip() or "未选择"))
-            rows.insert(2, ("来源", f"{self.source_list.count()} 个文件"))
-        else:
-            rows.insert(1, ("基准", f"{self.base_browser.currentText()} / {self.base_profile.currentText()}"))
-            rows.insert(2, ("来源", f"{self.source_browser.currentText()} / {self.source_profile.currentText()}"))
+        is_f = self.file_radio.isChecked()
+        rows = [("输入方式", "本地文件" if is_f else "浏览器配置"), ("基准", (self.base_edit.text().strip() or "未选择") if is_f else f"{self.base_browser.currentText()} / {self.base_profile.currentText()}"), ("来源", f"{self.source_list.count()} 个文件" if is_f else f"{self.source_browser.currentText()} / {self.source_profile.currentText()}"), ("去重策略", self.strategy_combo.currentText()), ("操作方式", self.output_combo.currentText()), ("输出格式", self.format_combo.currentText())]
         if self.output_combo.currentData() in {"single", "directory"}:
-            rows.append(("目标", self.destination_edit.text().strip() or "未选择"))
-        for key, value in rows:
-            QTreeWidgetItem(self.summary, [key, value])
+            rows.append(("目标位置", self.destination_edit.text().strip() or "未选择"))
+        for k, v in rows:
+            QTreeWidgetItem(self.summary, [k, v])
         self.summary.resizeColumnToContents(0)
 
     def _status(self, text: str, error: bool = False) -> None:
         self.status_text.setText(text)
-        self.status_text.setStyleSheet(f"color:{'#B7443E' if error else '#66727D'};font-weight:600")
+        self.status_text.setStyleSheet(f"color:{'#E11D48' if error else '#71717A'};font-size:11px;font-weight:500")
 
     def _range(self) -> tuple[datetime | None, datetime | None]:
-        start = self.start_time.dateTime().toPython() if self.start_check.isChecked() else None
-        end = self.end_time.dateTime().toPython() if self.end_check.isChecked() else None
-        return start, end
+        return (self.start_time.dateTime().toPython() if self.start_check.isChecked() else None, self.end_time.dateTime().toPython() if self.end_check.isChecked() else None)
 
     def scan_backups(self) -> None:
-        """List backups within the selected range."""
-        directory = Path(self.backup_dir.text().strip())
-        if not directory.is_dir():
-            self._status("请选择有效的备份目录", True)
-            return
+        d = Path(self.backup_dir.text().strip())
+        if not d.is_dir():
+            return self._status("请选择有效的备份目录", True)
         try:
-            backups = list_backups(directory, *self._range())
+            backups = list_backups(d, *self._range())
         except (OSError, ValueError) as exc:
-            self._status(str(exc), True)
-            return
+            return self._status(str(exc), True)
         self.backup_list.clear()
-        for path in backups:
-            item = QListWidgetItem(path.name)
-            item.setData(Qt.ItemDataRole.UserRole, str(path))
-            item.setToolTip(str(path))
-            self.backup_list.addItem(item)
+        for p in backups:
+            it = QListWidgetItem(p.name)
+            it.setData(Qt.ItemDataRole.UserRole, str(p))
+            it.setToolTip(str(p))
+            self.backup_list.addItem(it)
         self.backup_count.setText(f"找到 {len(backups)} 个备份")
         self.clean_button.setEnabled(bool(backups))
         self._status("备份扫描完成")
 
     def clean_scanned_backups(self) -> None:
-        """Delete scanned backups only after confirmation."""
         if not self.backup_list.count():
             return
-        answer = QMessageBox.question(self, "确认清理", f"将删除 {self.backup_list.count()} 个备份。是否继续？",
-                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                                      QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
-            self._status("已取消备份清理")
-            return
+        if QMessageBox.question(self, "确认清理", f"将删除 {self.backup_list.count()} 个备份。是否继续？", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            return self._status("已取消备份清理")
         try:
-            clean_backups(Path(self.backup_dir.text().strip()), start=self._range()[0],
-                          end=self._range()[1], dry_run=False, confirm=True)
+            s, e = self._range()
+            clean_backups(Path(self.backup_dir.text().strip()), start=s, end=e, dry_run=False, confirm=True)
         except (OSError, ValueError) as exc:
-            self._status(str(exc), True)
-            return
+            return self._status(str(exc), True)
         self.scan_backups()
         self._status("备份清理完成")
 
 
 def main() -> int:
-    """Create and run the desktop application."""
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("BookmarkClearup")
     app.setStyle("Fusion")
     app.setFont(QFont("Microsoft YaHei UI", 10))
-    window = MainWindow()
-    window.show()
+    w = MainWindow()
+    w.show()
     return app.exec()
-
