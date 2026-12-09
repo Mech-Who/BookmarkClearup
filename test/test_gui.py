@@ -167,3 +167,74 @@ def test_merge_preview_renders_tree_flat_and_filter(window, repo_temp_dir):
     assert window.preview_flat.topLevelItemCount() == 1
     assert window.preview_flat.topLevelItem(0).text(1) == "https://github.com/org"
     assert "1 / 2" in window.preview_count_label.text()
+
+
+def test_ai_classify_tab_preview_save_and_overwrite(window, repo_temp_dir, monkeypatch):
+    import json
+    from src.ai_classify import apply_ai_classification
+    from src.bookmark_io import load_chromium_file
+    from src.cli import _load_input
+
+    src = repo_temp_dir / "Bookmarks"
+    src.write_text(json.dumps({"version": 1, "roots": {"bookmark_bar": {
+        "type": "folder", "name": "Bookmarks", "id": "1", "date_added": "1", "date_last_used": "0", "date_modified": "1",
+        "children": [
+            {"type": "url", "name": "GitHub", "url": "https://github.com/org", "id": "2", "date_added": "1", "date_last_used": "2"},
+            {"type": "url", "name": "Python Docs", "url": "https://docs.python.org", "id": "3", "date_added": "1", "date_last_used": "1"},
+        ],
+    }}}), encoding="utf-8")
+
+    # Preset switching updates base URL, model & API protocol
+    window.ai_preset_combo.setCurrentIndex(window.ai_preset_combo.findData("claude"))
+    assert window.ai_format_combo.currentData() == "anthropic"
+    assert "anthropic" in window.ai_base_url_edit.text()
+
+    window.ai_preset_combo.setCurrentIndex(window.ai_preset_combo.findData("gemini"))
+    assert window.ai_format_combo.currentData() == "gemini"
+    assert "generativelanguage.googleapis.com" in window.ai_base_url_edit.text()
+
+    window.ai_preset_combo.setCurrentIndex(window.ai_preset_combo.findData("deepseek"))
+    assert window.ai_format_combo.currentData() == "openai"
+    assert "deepseek" in window.ai_base_url_edit.text()
+    assert window.ai_model_edit.text() == "deepseek-chat"
+
+    # Config save roundtrip
+    cfg_file = repo_temp_dir / "cfg.json"
+    window.save_current_ai_config(cfg_file)
+    assert cfg_file.is_file()
+
+    # Load file and populate AI preview
+    window._set_manual_ai_file(str(src))
+    window._ai_doc = _load_input(src)
+    res = apply_ai_classification(
+        window._ai_doc.roots,
+        {("bookmark_bar", 1): ("开发", "代码"), ("bookmark_bar", 2): ("学习", "文档")},
+    )
+    window.populate_ai_preview(res)
+
+    assert window.ai_save_btn.isEnabled()
+    assert window.ai_overwrite_btn.isEnabled()
+    assert window.ai_preview_flat.topLevelItemCount() == 2
+    assert "共 2 条" in window.ai_count_label.text()
+
+    # Filter works on new folder name
+    window.set_ai_preview_mode("flat")
+    window.ai_filter_edit.setText("代码")
+    assert window.ai_preview_flat.topLevelItemCount() == 1
+    assert window.ai_preview_flat.topLevelItem(0).text(0) == "GitHub"
+
+    # Save as separate file
+    out_file = repo_temp_dir / "ai_out.json"
+    assert window.save_ai_result(out_file) == out_file
+    assert out_file.is_file()
+
+    # Overwrite cancels when user declines, succeeds with backup when user confirms
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Cancel)
+    assert window.overwrite_ai_result() is None
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: QMessageBox.StandardButton.Ok)
+    backup = window.overwrite_ai_result()
+    assert backup is not None and backup.is_file()
+    _, reloaded = load_chromium_file(src)
+    assert reloaded["bookmark_bar"].children[0].name == "开发"
